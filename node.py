@@ -166,7 +166,49 @@ def on_kv(sender, item):
     add_version(item["key"], item["version"])
 
 
-HANDLERS = {"chat": on_chat, "kv": on_kv}
+# ---------- Part 6: Chandy-Lamport snapshot ----------
+# Works because every channel is FIFO: a marker arrives after everything that was sent before it.
+
+balance = 1000
+snapshots = {}      # id -> {"balance": ..., "in_flight": {peer: [...]}, "open": set of peers still recorded}
+
+
+def transfer(to, amount):
+    global balance
+    with lock:
+        balance -= amount                           # the money leaves at once
+        channels[to].send({"type": "money", "amount": amount})
+
+
+def on_money(sender, item):
+    global balance
+    balance += item["amount"]
+    for s in snapshots.values():
+        if sender in s["open"]:                     # sent before the sender's marker, arrived after our record
+            s["in_flight"][sender].append(item["amount"])
+
+
+def record(sid):
+    """Record own state, start recording every incoming channel, send a marker on every outgoing channel."""
+    snapshots[sid] = {"balance": balance, "in_flight": {p: [] for p in PEER_IDS}, "open": set(PEER_IDS)}
+    broadcast({"type": "marker", "id": sid})
+
+
+def start_snapshot():
+    sid = f"{NODE_ID}-{time.time_ns()}"
+    with lock:
+        record(sid)
+    return sid
+
+
+def on_marker(sender, item):
+    sid = item["id"]
+    if sid not in snapshots:
+        record(sid)                                 # first marker: the channel it came on is empty
+    snapshots[sid]["open"].discard(sender)          # this channel is done
+
+
+HANDLERS = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
 
 
 # ---------- HTTP ----------
@@ -194,12 +236,29 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = [dict(v) for v in store.get(self.path[4:], [])]
             return self.reply(200, {"versions": versions})
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            with lock:
+                s = snapshots.get(self.path[len("/snapshot/"):])
+                if s is None:
+                    return self.reply(404, {"error": "unknown snapshot"})
+                answer = {"done": not s["open"], "balance": s["balance"],
+                          "in_flight": {p: list(x) for p, x in s["in_flight"].items()}}
+            return self.reply(200, answer)
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/say":
             say(self.body()["text"])
             return self.reply(200, {"ok": True})
+        if self.path == "/transfer":
+            b = self.body()
+            transfer(b["to"], int(b["amount"]))
+            return self.reply(200, {"ok": True})
+        if self.path == "/snapshot":
+            return self.reply(200, {"id": start_snapshot()})
         if self.path == "/internal":
             b = self.body()
             on_internal(b["from"], b["items"])
